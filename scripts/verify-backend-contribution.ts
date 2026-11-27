@@ -89,7 +89,7 @@ const leakedKeys = (projection: Record<string, unknown>): readonly string[] => [
   ...Object.keys(projection).filter(key => !PUBLIC_SPEC_KEYS.includes(key)),
   ...IN_TREE_PRIVATE_KEYS.filter(key => key in projection),
 ]
-for (const id of ['dsh', 'claude', 'codex'] as const) {
+for (const id of BUILTIN_BACKEND_IDS) {
   const manifest = getBackend(id)?.manifest
   assert.ok(manifest !== undefined, `built-in manifest ${id} is registered`)
   const projection = backendContributionOf(manifest)

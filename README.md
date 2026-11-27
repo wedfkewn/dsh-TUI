@@ -803,3 +803,14 @@ regression on `windows-latest`, with Node 24 and no dependency installation. To 
 it locally on Windows: `node scripts/verify-update-process-windows.mjs`. It checks
 orphan descendants, timeout/cancellation, nested jobs, failure diagnostics, streams,
 arguments and an unrelated process; a Linux run explicitly skips native acceptance.
+
+### LiteMiyu backend (experimental)
+
+Install [LiteMiyu](https://github.com/miyu-agent/litemiyu) and configure its model in LiteMiyu first. With the official DSH CLI on PATH, clone this fork recursively, run `pnpm install --frozen-lockfile`, and start the compiled checkout:
+
+```sh
+DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu
+DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <full-session-uuid>
+```
+
+The TUI streams text, thinking and tool activity from LiteMiyu. Resuming reuses the native session and replays its text transcript. A bare `--resume` opens the last LiteMiyu session used in this TUI. The adapter uses the CLI's non-interactive permission policy, which declines operations that need confirmation. Attachments and interactive approvals are unavailable. Set `DSH_TUI_LITEMIYU_BIN` if the executable is outside PATH.

@@ -676,3 +676,14 @@ Windows 需要 Windows 10 / Server 2016 或更新版本，以及允许 `Add-Type
 真实原生回归，使用 Node 24，无需安装项目依赖。Windows 本机命令为
 `node scripts/verify-update-process-windows.mjs`，覆盖孤立后代、超时/取消、嵌套 job、
 失败诊断、输入输出、参数及无关进程存活；Linux 运行会明确跳过原生验收。
+
+### LiteMiyu 后端（实验性）
+
+安装 [LiteMiyu](https://github.com/miyu-agent/litemiyu)，并在 LiteMiyu 内配置模型。确保官方 DSH CLI 已加入 PATH，递归克隆这个 fork，再运行 `pnpm install --frozen-lockfile` 构建并启动。
+
+```sh
+DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu
+DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <完整会话 UUID>
+```
+
+界面流式显示 LiteMiyu 的回复、思考和工具活动。恢复时沿用原生会话并回放文字记录。`--resume` 省略 UUID 时恢复上次在本 TUI 使用的 LiteMiyu 会话。适配层沿用 CLI 的非交互权限策略，需要确认的操作会被拒绝。当前不支持附件和交互审批。可执行文件不在 PATH 中时可设置 `DSH_TUI_LITEMIYU_BIN`。
