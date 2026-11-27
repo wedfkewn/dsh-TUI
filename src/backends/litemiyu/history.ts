@@ -8,13 +8,19 @@ export function isSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
 }
 
-export async function readHistory(id: string) {
-  if (!isSessionId(id)) throw new Error('Expected a full LiteMiyu session UUID')
+export function sessionsDir(): string {
   const xdg = process.env.XDG_DATA_HOME
   const home = process.env.LITEMIYU_HOME
   const data = home ? join(home, 'data') : join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.local', 'share'), 'litemiyu')
-  const dir = join(data, 'sessions', id)
-  const files = (await readdir(dir)).filter(name => /^\d{12}\.jsonl$/.test(name)).sort()
+  return join(data, 'sessions')
+}
+
+export const segmentName = /^\d{12}\.jsonl$/
+
+export async function readHistory(id: string) {
+  if (!isSessionId(id)) throw new Error('Expected a full LiteMiyu session UUID')
+  const dir = join(sessionsDir(), id)
+  const files = (await readdir(dir)).filter(name => segmentName.test(name)).sort()
   const events: AgentEvent[] = []
   let cwd: string | undefined
   let lastTurn = 0
@@ -33,6 +39,7 @@ export async function readHistory(id: string) {
         cwd = row.body.cwd
         events.push({ type: 'session.ready', sessionId: id, cwd, model: typeof row.body.model === 'string' ? row.body.model : '' })
       }
+      if (row.kind === 'turn.started' && typeof row.body.cwd === 'string') cwd = row.body.cwd
       if (row.kind !== 'message.user' && row.kind !== 'message.assistant') continue
       const blocks = (Array.isArray(row.body.blocks) ? row.body.blocks : []).filter(isRecord).flatMap(block =>
         (block.type === 'text' || block.type === 'reasoning') && typeof block.text === 'string'

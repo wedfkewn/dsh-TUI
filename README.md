@@ -813,4 +813,4 @@ DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu
 DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <full-session-uuid>
 ```
 
-The TUI streams text, thinking and tool activity from LiteMiyu. Resuming reuses the native session and replays its text transcript. A bare `--resume` opens the last LiteMiyu session used in this TUI. The adapter uses the CLI's non-interactive permission policy, which declines operations that need confirmation. Attachments and interactive approvals are unavailable. Set `DSH_TUI_LITEMIYU_BIN` if the executable is outside PATH.
+The TUI streams text, thinking and tool activity from LiteMiyu. Use `/resume` to browse and preview local LiteMiyu sessions across projects. Resuming reuses the native session and replays its text transcript. A bare `--resume` opens the last LiteMiyu session used in this TUI. The adapter uses the CLI's non-interactive permission policy, which declines operations that need confirmation. Attachments and interactive approvals are unavailable. Set `DSH_TUI_LITEMIYU_BIN` if the executable is outside PATH.

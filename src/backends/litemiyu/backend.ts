@@ -9,6 +9,7 @@ import type { AgentEvent, AgentEventMeta, ContentBlockView, TurnEndReason } from
 import type { AgentSession, AgentSessionStatus } from '../../agent/session.js'
 import { writeFileAtomic } from '../shared/atomic-file.js'
 import { isRecord, parseJsonl } from '../shared/jsonl.js'
+import { liteMiyuCatalog } from './catalog.js'
 import { isSessionId, readHistory } from './history.js'
 
 const runFile = promisify(execFile)
@@ -33,7 +34,7 @@ function sessionPrefs(host: BackendHost) {
 }
 
 async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession> {
-  const replay = target.kind === 'resume' ? await readHistory(target.sessionId) : undefined
+  let replay = target.kind === 'resume' ? await readHistory(target.sessionId) : undefined
   const cwd = replay?.cwd ?? target.cwd ?? host.cwd
   const provisionalId = `new-${randomUUID()}`
   let nativeId = target.kind === 'resume' ? target.sessionId : undefined
@@ -51,7 +52,15 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
     cwd,
     get status() { return status },
     capabilities: { native: {} },
-    history: async () => nativeId ? (await readHistory(nativeId)).events : [],
+    history: async () => {
+      if (replay && turn === replay.lastTurn) {
+        const events = replay.events
+        replay = undefined
+        return events
+      }
+      replay = undefined
+      return nativeId ? (await readHistory(nativeId)).events : []
+    },
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -61,6 +70,7 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
       if (input.images?.length || input.blocks?.some(block => block.type !== 'text')) {
         return { accepted: false, reason: 'LiteMiyu currently accepts text only' }
       }
+      replay = undefined
       const prompt = input.blocks?.map(block => block.text ?? '').join('\n') || input.text
       const args = ['ask', '--format', 'jsonl']
       if (nativeId) args.push('--session', nativeId)
@@ -184,6 +194,7 @@ export const liteMiyuBackend: AgentBackend = {
     } catch { /* The picker shows the dependency hint. */ }
     return { installed: false, hint: 'Install LiteMiyu and put litemiyu on PATH (https://github.com/miyu-agent/litemiyu)' }
   },
+  catalog: liteMiyuCatalog,
   launch: { sessionPrefs, resumeCommand: id => `dsh-tui --backend litemiyu --resume ${id}` },
   open,
 }

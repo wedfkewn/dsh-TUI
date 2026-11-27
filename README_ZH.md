@@ -686,4 +686,4 @@ DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu
 DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <完整会话 UUID>
 ```
 
-界面流式显示 LiteMiyu 的回复、思考和工具活动。恢复时沿用原生会话并回放文字记录。`--resume` 省略 UUID 时恢复上次在本 TUI 使用的 LiteMiyu 会话。适配层沿用 CLI 的非交互权限策略，需要确认的操作会被拒绝。当前不支持附件和交互审批。可执行文件不在 PATH 中时可设置 `DSH_TUI_LITEMIYU_BIN`。
+界面流式显示 LiteMiyu 的回复、思考和工具活动。用 `/resume` 浏览和预览各项目的本地 LiteMiyu 会话。恢复时沿用原生会话并回放文字记录。`--resume` 省略 UUID 时恢复上次在本 TUI 使用的 LiteMiyu 会话。适配层沿用 CLI 的非交互权限策略，需要确认的操作会被拒绝。当前不支持附件和交互审批。可执行文件不在 PATH 中时可设置 `DSH_TUI_LITEMIYU_BIN`。

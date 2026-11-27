@@ -75,7 +75,27 @@ chat = "fake/m1"
   assert.equal(first.ref.sessionId, id)
   assert.ok(id)
   await assert.rejects(backend.open({ kind: 'resume', sessionId: '../invalid' }, host))
-  const resumed = await backend.open({ kind: 'resume', sessionId: id }, host)
+  const catalog = backend.catalog!
+  const corrupt = '11111111-1111-4111-8111-111111111111'
+  const child = '22222222-2222-4222-8222-222222222222'
+  const sessions = join(dir, 'data', 'sessions')
+  await mkdir(join(sessions, corrupt))
+  await mkdir(join(sessions, child))
+  await writeFile(join(sessions, child, '000000000001.jsonl'), JSON.stringify({
+    kind: 'session.created', body: { parent: id, cwd: dir },
+  }) + '\n')
+  assert.equal(await catalog.info?.(corrupt), undefined)
+  assert.equal(await catalog.info?.(child), undefined)
+  const rows = await catalog.list({ cwd: dir })
+  assert.deepEqual(rows.map(row => row.id), [id])
+  assert.equal(rows[0]?.backendId, 'litemiyu')
+  assert.equal(rows[0]?.title.text, 'first prompt')
+  assert.deepEqual(await catalog.list({ cwd: join(dir, 'other') }), [])
+  assert.deepEqual((await catalog.list({ allProjects: true })).map(row => row.id), [id])
+  assert.equal((await catalog.info?.(id, dir))?.id, id)
+  assert.deepEqual((await catalog.preview?.(id, { limit: 2 }))?.map(entry => [entry.role, entry.text]),
+    [['user', 'first prompt'], ['assistant', 'LiteMiyu works']])
+  const resumed = await backend.open({ kind: 'resume', sessionId: rows[0]!.id }, host)
   const history = await resumed.history()
   assert.ok(history.some(event => event.type === 'user.message' && event.text === 'first prompt'))
   assert.ok(history.some(event => event.type === 'assistant.message' && event.blocks.some(block => block.text === 'LiteMiyu works')))
@@ -83,7 +103,7 @@ chat = "fake/m1"
   assert.equal(requests.length, 2)
   assert.match(requests[1]!, /first prompt/)
   assert.match(requests[1]!, /second prompt/)
-  console.log('PASS LiteMiyu streamed reply, native history, and resumed context')
+  console.log('PASS LiteMiyu streamed reply, native catalog, preview, and resumed context')
 } finally {
   server.closeAllConnections()
   await new Promise<void>(resolve => server.close(() => resolve()))
