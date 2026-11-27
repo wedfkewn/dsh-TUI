@@ -69,6 +69,8 @@ driver = "openai-chat"
 base_url = "http://127.0.0.1:${port}/v1"
 key = { env = "DSH_TUI_VERIFY_LITEMIYU_KEY" }
 [providers.fake.models.m1]
+[providers.fake.models.m2]
+window = 32000
 [models]
 chat = "fake/m1"
 `)
@@ -103,7 +105,20 @@ chat = "fake/m1"
   const history = await resumed.history()
   assert.ok(history.some(event => event.type === 'user.message' && event.text.startsWith('first prompt')))
   assert.ok(history.some(event => event.type === 'assistant.message' && event.blocks.some(block => block.text === 'LiteMiyu works')))
+  const models = resumed.capabilities.models
+  if (models) {
+    assert.deepEqual((await models.list()).map(model => model.id), ['fake/m1', 'fake/m2'])
+    assert.equal((await models.set({ model: 'fake/missing' })).kind, 'refused')
+    assert.equal((await models.set({ model: 'fake/m2' })).kind, 'switched')
+  }
   await talk(resumed, 'second prompt')
+  if (models) {
+    assert.equal(JSON.parse(requests[1]!).model, 'm2')
+    assert.equal(models.current().model, 'fake/m2')
+    const reopened = await backend.open({ kind: 'resume', sessionId: id }, host)
+    assert.equal(reopened.capabilities.models?.current().model, 'fake/m2')
+    await reopened.dispose()
+  }
   assert.equal(requests.length, 2)
   assert.match(requests[0]!, /fixture-file-content/)
   assert.match(requests[1]!, /first prompt/)

@@ -814,3 +814,5 @@ DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <full-sess
 ```
 
 The TUI streams text, thinking and tool activity from LiteMiyu. Use `/resume` to browse and preview local LiteMiyu sessions across projects. Resuming reuses the native session and replays its text transcript. A bare `--resume` opens the last LiteMiyu session used in this TUI. Text files can be included with `@path`. The stock CLI declines operations that require confirmation. For pasted images, image file attachments and per-request approval dialogs, build and select the [optional LiteMiyu bridge](compat/litemiyu/README.md). Set `DSH_TUI_LITEMIYU_BIN` to select a specific LiteMiyu binary.
+
+In a bridge-enabled session, use `/model` to pick a configured model. LiteMiyu applies it to the next message in that session.

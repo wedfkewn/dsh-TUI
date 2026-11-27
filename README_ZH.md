@@ -687,3 +687,5 @@ DSH_TUI_NO_DELEGATE=1 node bin/dsh-tui.js --backend litemiyu --resume <完整会
 ```
 
 界面流式显示 LiteMiyu 的回复、思考和工具活动。用 `/resume` 浏览和预览各项目的本地 LiteMiyu 会话。恢复时沿用原生会话并回放文字记录。`--resume` 省略 UUID 时恢复上次在本 TUI 使用的 LiteMiyu 会话。可用 `@路径` 附上文本文件。原版 CLI 会拒绝需要确认的操作。要粘贴图片、附加图片文件或使用逐次审批弹窗，请编译并指定[可选的 LiteMiyu 桥接版本](compat/litemiyu/README.md)。用 `DSH_TUI_LITEMIYU_BIN` 指定要使用的 LiteMiyu 可执行文件。
+
+启用桥接后，可以用 `/model` 选择已配置模型，当前会话的下一条消息会使用新模型。

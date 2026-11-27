@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import type { AgentBackend, BackendHost, OpenTarget } from '../../agent/backend.js'
+import type { ModelOption, ModelRef } from '../../agent/capabilities.js'
 import type { AgentEvent, AgentEventMeta, ContentBlockView, PermissionRequestView, TurnEndReason } from '../../agent/events.js'
 import type { AgentSession, AgentSessionStatus } from '../../agent/session.js'
 import { writeFileAtomic } from '../shared/atomic-file.js'
@@ -17,11 +18,11 @@ const runFile = promisify(execFile)
 const executable = () => process.env.DSH_TUI_LITEMIYU_BIN || 'litemiyu'
 const bridgeFlag = '--dsh-tui-jsonl'
 
-async function supportsBridge(): Promise<boolean> {
+async function bridgeHelp(): Promise<string> {
   try {
     const { stdout } = await runFile(executable(), ['ask', '--help'], { timeout: 3000, windowsHide: true })
-    return stdout.includes(bridgeFlag)
-  } catch { return false }
+    return stdout
+  } catch { return '' }
 }
 
 function sessionPrefs(host: BackendHost) {
@@ -44,7 +45,8 @@ function sessionPrefs(host: BackendHost) {
 
 async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession> {
   let replay = target.kind === 'resume' ? await readHistory(target.sessionId) : undefined
-  const interactive = await supportsBridge()
+  const help = await bridgeHelp()
+  const interactive = help.includes(bridgeFlag)
   const cwd = replay?.cwd ?? target.cwd ?? host.cwd
   const provisionalId = `new-${randomUUID()}`
   let nativeId = target.kind === 'resume' ? target.sessionId : undefined
@@ -59,12 +61,46 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
     for (const listener of listeners) listener(events, { replay: false, wake })
   }
 
+  let activeModel = replay?.model ?? ''
+  let selectedModel: string | undefined
+  const showModel = (model: string, source: 'user' | 'settings') => {
+    if (!model || model === activeModel) return
+    activeModel = model
+    emit([{ type: 'model.changed', model, source }])
+  }
+  const listModels = async (): Promise<ModelOption[]> => {
+    const { stdout } = await runFile(executable(), ['ask', '--dsh-tui-models'], { cwd, timeout: 12000, windowsHide: true })
+    const row = parseJsonl(stdout).records.find(record => record.type === 'models')
+    if (!row || !Array.isArray(row.models)) throw new Error('LiteMiyu did not return a model list')
+    if (!nativeId && !activeModel && typeof row.default === 'string') showModel(row.default, 'settings')
+    return row.models.filter(isRecord).flatMap(model => typeof model.id === 'string' && typeof model.label === 'string'
+      ? [{ id: model.id, label: model.label, description: typeof model.description === 'string' ? model.description : undefined }] : [])
+  }
+  const modelControls = {
+    list: listModels,
+    current: (): ModelRef => ({ model: activeModel }),
+    async set(ref: ModelRef) {
+      let choices: ModelOption[]
+      try { choices = await listModels() } catch {
+        return { kind: 'refused', reason: '无法读取 LiteMiyu 模型列表' } as const
+      }
+      if (status !== 'idle') return { kind: 'refused', reason: '请等待 LiteMiyu 完成当前回复' } as const
+      if (!choices.some(model => model.id === ref.model)) {
+        return { kind: 'refused', reason: `LiteMiyu 模型不可用：${ref.model}` } as const
+      }
+      selectedModel = ref.model
+      emit([{ type: 'notice', level: 'info', text: `已选择 ${ref.model}，下一条消息将切换模型` }])
+      return { kind: 'switched' } as const
+    },
+  }
+
   return {
     ref: { backendId: 'litemiyu', get sessionId() { return nativeId ?? provisionalId } },
     cwd,
     get status() { return status },
     capabilities: {
       native: {},
+      ...(interactive && help.includes('--dsh-tui-models') ? { models: modelControls } : {}),
       ...(interactive ? {
         images: { limits: imageLimits },
         permissions: {
@@ -112,6 +148,10 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
       const prompt = blocks?.map(block => block.text ?? '').join('\n') || input.text
       const args = ['ask', '--format', 'jsonl']
       if (interactive) args.push(bridgeFlag)
+      const requestedModel = selectedModel
+      selectedModel = undefined
+      if (requestedModel) args.push('--model', requestedModel)
+      let modelConfirmed = false
       if (nativeId) args.push('--session', nativeId)
       const child = spawn(executable(), args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -144,7 +184,13 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
         const row = parseJsonl(line).records[0]
         if (!row) return
         const time = Date.now()
-        if (row.type === 'session' && isSessionId(row.session) && (!nativeId || nativeId === row.session)) {
+        if (row.type === 'model.selected' && requestedModel && typeof row.reference === 'string') {
+          modelConfirmed = true
+          showModel(row.reference, 'user')
+        } else if (row.type === 'model.active') {
+          const model = typeof row.reference === 'string' ? row.reference : typeof row.model === 'string' ? row.model : ''
+          showModel(model, 'settings')
+        } else if (row.type === 'session' && isSessionId(row.session) && (!nativeId || nativeId === row.session)) {
           nativeId = row.session
           try { sessionPrefs(host).setLastSession(nativeId) } catch { host.debug('Could not remember the LiteMiyu session') }
         } else if ((row.type === 'text' || row.type === 'thinking') && typeof row.text === 'string') {
@@ -216,6 +262,8 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
             : { kind: 'error', message: detail ?? `LiteMiyu exited (${exit ?? 'signal'})` }
           emit([
             ...cancelled,
+            ...(requestedModel && !modelConfirmed && !stopped
+              ? [{ type: 'notice' as const, level: 'error' as const, text: `未能切换 LiteMiyu 模型 ${requestedModel}：${detail ?? '请重新选择模型'}` }] : []),
             ...(blocks.length ? [{ type: 'assistant.message' as const, seq: ++seq, anchor: attemptId, attemptId, turn: position, step: 1, time, blocks, canonical: true }] : []),
             { type: 'assistant.attempt.end', attemptId, outcome: blocks.length ? 'committed' : 'aborted' },
             { type: 'step.end', turn: position, step: 1 },

@@ -23,6 +23,7 @@ export async function readHistory(id: string) {
   const files = (await readdir(dir)).filter(name => segmentName.test(name)).sort()
   const events: AgentEvent[] = []
   let cwd: string | undefined
+  let model = ''
   let lastTurn = 0
   let lastSeq = 0
   for (const file of files) {
@@ -37,7 +38,12 @@ export async function readHistory(id: string) {
       const anchor = String(seq)
       if (row.kind === 'session.created' && typeof row.body.cwd === 'string') {
         cwd = row.body.cwd
-        events.push({ type: 'session.ready', sessionId: id, cwd, model: typeof row.body.model === 'string' ? row.body.model : '' })
+        model = typeof row.body.model === 'string' ? row.body.model : ''
+        events.push({ type: 'session.ready', sessionId: id, cwd, model })
+      }
+      if (row.kind === 'session.policy_changed' && typeof row.body.model === 'string') {
+        model = row.body.model
+        events.push({ type: 'model.changed', model, source: 'resume' })
       }
       if (row.kind === 'turn.started' && typeof row.body.cwd === 'string') cwd = row.body.cwd
       if (row.kind !== 'message.user' && row.kind !== 'message.assistant') continue
@@ -53,5 +59,5 @@ export async function readHistory(id: string) {
     }
   }
   if (cwd === undefined) throw new Error('LiteMiyu session creation record is missing')
-  return { cwd, events, lastTurn, lastSeq }
+  return { cwd, events, lastTurn, lastSeq, model }
 }
