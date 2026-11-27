@@ -1,0 +1,424 @@
+diff --git a/crates/litemiyu/src/cli/ask/bridge.rs b/crates/litemiyu/src/cli/ask/bridge.rs
+new file mode 100644
+index 0000000..6c0c6ed
+--- /dev/null
++++ b/crates/litemiyu/src/cli/ask/bridge.rs
+@@ -0,0 +1,129 @@
++//! Opt-in JSONL input for a supervising UI. Exact-request approvals only.
++
++use std::collections::HashMap;
++use std::io::{self, BufRead, Read};
++use std::path::PathBuf;
++use std::sync::mpsc::Sender;
++
++use lm_engine::session::{Attach, AttachSource};
++use lm_kernel::kernel::event::{ApprovalDecided, ApprovalRequested, Decision};
++use serde::Deserialize;
++use serde_json::json;
++
++use super::drive::Event;
++use super::out::line;
++
++#[derive(Deserialize)]
++struct Prompt {
++    text: String,
++    #[serde(default)]
++    images: Vec<PathBuf>,
++}
++
++#[derive(Deserialize)]
++pub(super) struct Reply {
++    pub request_id: String,
++    pub allow: bool,
++}
++
++fn bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<String>> {
++    let mut line = String::new();
++    let read = reader.take(limit as u64 + 1).read_line(&mut line)?;
++    if read == 0 {
++        return Ok(None);
++    }
++    if read > limit || !line.ends_with('\n') {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "invalid bridge frame",
++        ));
++    }
++    Ok(Some(line))
++}
++
++pub(super) fn prompt() -> Option<(String, Vec<Attach>)> {
++    let line = bounded_line(&mut io::stdin().lock(), super::input::LIMIT).ok()??;
++    let prompt: Prompt = serde_json::from_str(&line).ok()?;
++    if prompt.text.len() > super::input::LIMIT
++        || (prompt.text.trim().is_empty() && prompt.images.is_empty())
++        || prompt.images.len() > 8
++    {
++        return None;
++    }
++    let mut images = Vec::new();
++    for path in prompt.images {
++        let metadata = path.metadata().ok()?;
++        if !path.is_absolute()
++            || !metadata.is_file()
++            || metadata.len() > lm_engine::tool::picture::MAX_BYTES
++        {
++            return None;
++        }
++        let name = path.file_name()?.to_string_lossy().into_owned();
++        images.push(Attach {
++            name,
++            source: AttachSource::File(path),
++            keep: true,
++        });
++    }
++    Some((prompt.text, images))
++}
++
++pub(super) fn listen(tx: Sender<Event>) {
++    std::thread::spawn(move || {
++        let mut stdin = io::stdin().lock();
++        while let Ok(Some(line)) = bounded_line(&mut stdin, 16384) {
++            let Ok(reply) = serde_json::from_str(&line) else {
++                continue;
++            };
++            if tx.send(Event::Reply(reply)).is_err() {
++                return;
++            }
++        }
++        // A disconnected supervisor cannot grant permission.
++        let _sent = tx.send(Event::Signal(true));
++    });
++}
++
++#[derive(Default)]
++pub(super) struct Approvals {
++    waiting: HashMap<String, (String, String)>,
++}
++
++impl Approvals {
++    fn id(session: &str, call: &str) -> String {
++        format!("{session}:{call}")
++    }
++
++    pub fn request(&mut self, session: String, asked: &ApprovalRequested) {
++        let call = asked.call_id.to_string();
++        let id = Self::id(&session, &call);
++        self.waiting.insert(id.clone(), (session, call.clone()));
++        line(&json!({
++            "type": "approval.request", "request_id": id, "call_id": call,
++            "access": asked.access.as_str(), "detail": asked.detail,
++        }));
++    }
++
++    pub fn resolve(&mut self, reply: Reply) -> Option<(String, String, Decision)> {
++        let (session, call) = self.waiting.remove(&reply.request_id)?;
++        Some((
++            session,
++            call,
++            if reply.allow {
++                Decision::Once
++            } else {
++                Decision::Deny
++            },
++        ))
++    }
++
++    pub fn settled(&mut self, session: &str, decided: &ApprovalDecided) {
++        let id = Self::id(session, &decided.call_id.to_string());
++        self.waiting.remove(&id);
++        line(&json!({
++            "type": "approval.settled", "request_id": id,
++            "allowed": decided.decision != Decision::Deny,
++        }));
++    }
++}
+diff --git a/crates/litemiyu/src/cli/ask/drive.rs b/crates/litemiyu/src/cli/ask/drive.rs
+index 6dfe55f..8e063c9 100644
+--- a/crates/litemiyu/src/cli/ask/drive.rs
++++ b/crates/litemiyu/src/cli/ask/drive.rs
+@@ -6,9 +6,11 @@ use std::os::unix::net::UnixStream;
+ use std::sync::mpsc;
+ use std::time::{Duration, Instant};
+ 
++use lm_engine::session::Attach;
+ use lm_kernel::kernel::event::{Decision, Response};
+ use lm_kernel::kernel::session::Answer;
+ 
++use super::bridge::{self, Approvals, Reply};
+ use super::ending::{Ending, Stop, ending};
+ use super::follow::Follow;
+ use super::out::Output;
+@@ -24,6 +26,7 @@ pub(super) enum Event {
+     Update(Box<Update>),
+     /// 收到的信号：SIGINT 是假，SIGTERM 是真。
+     Signal(bool),
++    Reply(Reply),
+ }
+ 
+ /// 怎么跑。
+@@ -32,6 +35,8 @@ pub struct Plan {
+     pub session: Option<String>,
+     /// 说的话。
+     pub message: String,
++    pub images: Vec<Attach>,
++    pub interactive: bool,
+     /// 要问人的高危命令放行（`--yes`）。
+     pub yes: bool,
+     /// 新开的会话用哪个预设（`--preset`、`--bare`）：查过在的名字；没写的照配置里的默认预设。
+@@ -52,6 +57,9 @@ pub struct Plan {
+ pub fn drive(plan: Plan, words: &Words, output: &mut dyn Output) -> Ending {
+     let (tx, rx) = mpsc::channel();
+     signals(&tx);
++    if plan.interactive {
++        bridge::listen(tx.clone());
++    }
+     let mut core = Core::new(move |update| tx.send(Event::Update(Box::new(update))).is_ok());
+     if let Some(preset) = plan.preset {
+         core.first_preset(preset);
+@@ -64,6 +72,7 @@ pub fn drive(plan: Plan, words: &Words, output: &mut dyn Output) -> Ending {
+         rx,
+         follow: Follow::new(words.code()),
+         yes: plan.yes,
++        approvals: plan.interactive.then(Approvals::default),
+         session: None,
+         stop: None,
+         deadline: plan
+@@ -71,13 +80,13 @@ pub fn drive(plan: Plan, words: &Words, output: &mut dyn Output) -> Ending {
+             .and_then(|timeout| Instant::now().checked_add(timeout)),
+         max_steps: plan.max_steps,
+     };
+-    if !plan.yes {
++    if !plan.yes && !plan.interactive {
+         run.core.send(Command::Unattended);
+     }
+     let new = plan.session.is_none();
+     let command = Command::Send {
+         text: plan.message,
+-        images: Vec::new(),
++        images: plan.images,
+     };
+     let ended = run.go(plan.session, (command, plan.model), words, output, new);
+     run.close();
+@@ -91,6 +100,7 @@ struct Run {
+     rx: mpsc::Receiver<Event>,
+     follow: Follow,
+     yes: bool,
++    approvals: Option<Approvals>,
+     /// 开好的会话。
+     session: Option<String>,
+     /// 命令行自己停下的。
+@@ -134,6 +144,7 @@ impl Run {
+         loop {
+             let update = match self.next() {
+                 Some(Event::Update(update)) => *update,
++                Some(Event::Reply(_)) => continue,
+                 Some(Event::Signal(_)) | None => return Err(self.stopped(words)),
+             };
+             match update {
+@@ -206,6 +217,7 @@ impl Run {
+                     self.stop = Some(Stop::Interrupted);
+                     self.interrupt();
+                 }
++                Event::Reply(reply) => self.bridge_reply(reply),
+                 Event::Update(update) => self.update(*update, words, output, new)?,
+             }
+             if self.max_steps.is_some_and(|max| self.follow.opened > max) && self.stop.is_none() {
+@@ -293,6 +305,7 @@ impl Run {
+         }
+         while let Ok(event) = self.rx.try_recv() {
+             match event {
++                Event::Reply(reply) => self.bridge_reply(reply),
+                 Event::Update(update) => self.update(*update, words, output, new)?,
+                 Event::Signal(_) => {
+                     self.stop = Some(Stop::Interrupted);
+@@ -313,6 +326,19 @@ impl Run {
+ 
+     /// 替人答一次问（开关交到以前就问了的、`--yes`）：确认的，`--yes` 允许这一次，不然拒；提问的，每道题都不答。
+     fn answer(&mut self, session: String, asking: &Asking) {
++        if let Some(approvals) = &mut self.approvals {
++            match asking {
++                Asking::Approval(asked) => {
++                    approvals.request(session, asked);
++                    return;
++                }
++                Asking::Decided(decided) => {
++                    approvals.settled(&session, decided);
++                    return;
++                }
++                _ => {}
++            }
++        }
+         let (call, answer) = match asking {
+             Asking::Approval(asked) => {
+                 let decision = if self.yes {
+@@ -352,6 +378,23 @@ impl Run {
+         });
+     }
+ 
++    fn bridge_reply(&mut self, reply: Reply) {
++        let Some((session, call, decision)) =
++            self.approvals.as_mut().and_then(|a| a.resolve(reply))
++        else {
++            return;
++        };
++        self.core.send(Command::Answer {
++            session,
++            call,
++            answer: Answer::Approval {
++                decision,
++                reason: None,
++                attachments: Vec::new(),
++            },
++        });
++    }
++
+     /// 打断在进行的这一轮（同全屏 Ctrl+C：排着的话退回来）。
+     fn interrupt(&self) {
+         self.core.send(Command::Interrupt { send: false });
+diff --git a/crates/litemiyu/src/cli/ask/mod.rs b/crates/litemiyu/src/cli/ask/mod.rs
+index 068b752..dd80ec4 100644
+--- a/crates/litemiyu/src/cli/ask/mod.rs
++++ b/crates/litemiyu/src/cli/ask/mod.rs
+@@ -1,6 +1,7 @@
+ //! `litemiyu ask`：不进全屏，说一句就回（照 Miyu `cli/ask.md`）。读参数、凑话（`input.rs`）、
+ //! 找会话（`sessions.rs`）、看有没有能用的模型，交给 `drive.rs` 跑；三种输出在 `text.rs`、`out.rs`。
+ 
++mod bridge;
+ mod drive;
+ mod ending;
+ mod follow;
+@@ -37,6 +38,7 @@ pub const CMD: Cmd = Cmd {
+         Opt::value("preset", None, "v.preset", "o.ask.preset"),
+         Opt::flag("bare", None, "o.ask.bare"),
+         Opt::flag("yes", None, "o.ask.yes"),
++        Opt::flag("dsh-tui-jsonl", None, "o.ask.dsh_tui_jsonl"),
+         Opt::value("timeout", None, "v.time", "o.ask.timeout"),
+         Opt::value("max-steps", None, "v.n", "o.ask.max_steps"),
+         Opt::flag("rescue", None, "o.ask.rescue"),
+@@ -73,6 +75,12 @@ fn ask(parsed: Parsed, words: &Words) -> ExitCode {
+         Format::Json => Box::new(out::Json::new(words)),
+         Format::Jsonl => Box::new(out::Jsonl::new(words)),
+     };
++    let bridge = parsed.has("dsh-tui-jsonl");
++    if bridge && (format != Format::Jsonl || parsed.has("yes") || !parsed.words.is_empty()) {
++        let ending = Ending::early(misuse::USAGE, "bridge_usage");
++        output.finish(&ending, &follow::Follow::new(words.code()), None);
++        return ExitCode::from(ending.exit);
++    }
+     let plan = match plan(&parsed, words) {
+         Ok(plan) => plan,
+         Err(Early::Misuse(bad)) => return early_misuse(format, words, &bad),
+@@ -81,6 +89,11 @@ fn ask(parsed: Parsed, words: &Words) -> ExitCode {
+             return ExitCode::from(ending.exit);
+         }
+     };
++    if bridge && plan.elsewhere {
++        let ending = Ending::early(1, "session_open_in_another_window");
++        output.finish(&ending, &follow::Follow::new(words.code()), None);
++        return ExitCode::from(ending.exit);
++    }
+     let ending = match plan.elsewhere {
+         true => remote::drive(plan, words, output.as_mut()),
+         false => drive::drive(plan, words, output.as_mut()),
+@@ -150,17 +163,30 @@ fn plan(parsed: &Parsed, words: &Words) -> Result<drive::Plan, Early> {
+             return Err(Early::Misuse(bad));
+         }
+     }
+-    let message = input::message(&parsed.words).map_err(|why| match why {
+-        NoMessage::Missing => Early::Misuse(Misuse::Missing("litemiyu ask".to_string())),
+-        NoMessage::NotUtf8 => early(words, misuse::USAGE, "usage", words.get("stdin_not_utf8")),
+-        NoMessage::TooLong => early(words, misuse::USAGE, "usage", words.get("too_long")),
+-        NoMessage::Unreadable(why) => early(
+-            words,
+-            1,
+-            "failed",
+-            &words.say("stdin_unreadable", &[("reason", &words.why(&why))]),
+-        ),
+-    })?;
++    let interactive = parsed.has("dsh-tui-jsonl");
++    let (message, images) = if interactive {
++        bridge::prompt().ok_or_else(|| {
++            early(
++                words,
++                misuse::USAGE,
++                "bridge_prompt",
++                "Invalid dsh-TUI bridge prompt",
++            )
++        })?
++    } else {
++        let message = input::message(&parsed.words).map_err(|why| match why {
++            NoMessage::Missing => Early::Misuse(Misuse::Missing("litemiyu ask".to_string())),
++            NoMessage::NotUtf8 => early(words, misuse::USAGE, "usage", words.get("stdin_not_utf8")),
++            NoMessage::TooLong => early(words, misuse::USAGE, "usage", words.get("too_long")),
++            NoMessage::Unreadable(why) => early(
++                words,
++                1,
++                "failed",
++                &words.say("stdin_unreadable", &[("reason", &words.why(&why))]),
++            ),
++        })?;
++        (message, Vec::new())
++    };
+     let mut message = message;
+     for file in &files {
+         message.push(' ');
+@@ -183,6 +209,8 @@ fn plan(parsed: &Parsed, words: &Words) -> Result<drive::Plan, Early> {
+         elsewhere,
+         session,
+         message,
++        images,
++        interactive,
+         yes: parsed.has("yes"),
+         preset,
+         rescue,
+diff --git a/crates/litemiyu/src/cli/ask/out.rs b/crates/litemiyu/src/cli/ask/out.rs
+index 0c15dee..da90af1 100644
+--- a/crates/litemiyu/src/cli/ask/out.rs
++++ b/crates/litemiyu/src/cli/ask/out.rs
+@@ -68,7 +68,7 @@ fn turn(turn: &Turn) -> Map<String, Value> {
+ }
+ 
+ /// 写一行到标准输出、冲掉（那头关了的不崩）。
+-fn line(value: &Value) {
++pub(super) fn line(value: &Value) {
+     let mut out = std::io::stdout().lock();
+     drop(writeln!(out, "{value}").and_then(|()| out.flush()));
+ }
+diff --git a/crates/litemiyu/src/cli/ask/remote.rs b/crates/litemiyu/src/cli/ask/remote.rs
+index 14c9f58..3cc106f 100644
+--- a/crates/litemiyu/src/cli/ask/remote.rs
++++ b/crates/litemiyu/src/cli/ask/remote.rs
+@@ -135,7 +135,7 @@ fn run(
+     let stop = loop {
+         match rx.recv_timeout(POLL) {
+             Ok(Event::Signal(_)) => break Some(Stop::Interrupted),
+-            Ok(Event::Update(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
++            Ok(Event::Update(_) | Event::Reply(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+             // 收信号的线程没装上：照旧每隔一会儿看一次。
+             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+         }
+diff --git a/resources/tui/cli/en.json b/resources/tui/cli/en.json
+index 6259a6c..e93e53b 100644
+--- a/resources/tui/cli/en.json
++++ b/resources/tui/cli/en.json
+@@ -67,6 +67,7 @@
+     "o.ask.session": "Continue the given session",
+     "o.ask.timeout": "Maximum time to wait, e.g. 30s, 10m, 1h",
+     "o.ask.yes": "Allow risky commands that need confirmation",
++    "o.ask.dsh_tui_jsonl": "Read prompt, image paths and per-request decisions as JSONL from stdin",
+     "o.help": "Print help",
+     "o.root.api": "Rescue API (default: openai-chat)",
+     "o.root.bare": "Same as --preset bare",
+diff --git a/resources/tui/cli/zh.json b/resources/tui/cli/zh.json
+index fd9c322..8a337d3 100644
+--- a/resources/tui/cli/zh.json
++++ b/resources/tui/cli/zh.json
+@@ -67,6 +67,7 @@
+     "o.ask.session": "继续指定的会话",
+     "o.ask.timeout": "最长等待时间，例如 30s、10m、1h",
+     "o.ask.yes": "放行需要确认的高危命令（破坏系统的命令仍然拒绝）",
++    "o.ask.dsh_tui_jsonl": "从标准输入读取 JSONL 提示词、图片路径和逐次审批决定",
+     "o.help": "显示帮助",
+     "o.root.api": "应急模式的接口（默认 openai-chat）",
+     "o.root.bare": "同 --preset bare",

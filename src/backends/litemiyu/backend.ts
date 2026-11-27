@@ -5,15 +5,24 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import type { AgentBackend, BackendHost, OpenTarget } from '../../agent/backend.js'
-import type { AgentEvent, AgentEventMeta, ContentBlockView, TurnEndReason } from '../../agent/events.js'
+import type { AgentEvent, AgentEventMeta, ContentBlockView, PermissionRequestView, TurnEndReason } from '../../agent/events.js'
 import type { AgentSession, AgentSessionStatus } from '../../agent/session.js'
 import { writeFileAtomic } from '../shared/atomic-file.js'
 import { isRecord, parseJsonl } from '../shared/jsonl.js'
+import { imageLimits, stageImages } from './bridge.js'
 import { liteMiyuCatalog } from './catalog.js'
 import { isSessionId, readHistory } from './history.js'
 
 const runFile = promisify(execFile)
 const executable = () => process.env.DSH_TUI_LITEMIYU_BIN || 'litemiyu'
+const bridgeFlag = '--dsh-tui-jsonl'
+
+async function supportsBridge(): Promise<boolean> {
+  try {
+    const { stdout } = await runFile(executable(), ['ask', '--help'], { timeout: 3000, windowsHide: true })
+    return stdout.includes(bridgeFlag)
+  } catch { return false }
+}
 
 function sessionPrefs(host: BackendHost) {
   const dir = host.dataDir
@@ -35,6 +44,7 @@ function sessionPrefs(host: BackendHost) {
 
 async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession> {
   let replay = target.kind === 'resume' ? await readHistory(target.sessionId) : undefined
+  const interactive = await supportsBridge()
   const cwd = replay?.cwd ?? target.cwd ?? host.cwd
   const provisionalId = `new-${randomUUID()}`
   let nativeId = target.kind === 'resume' ? target.sessionId : undefined
@@ -42,6 +52,8 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
   let seq = replay?.lastSeq ?? 0
   let status: AgentSessionStatus = 'idle'
   let stop: (() => Promise<void>) | undefined
+  let answer: ((requestId: string, allow: boolean) => void) | undefined
+  const approvals = new Map<string, PermissionRequestView>()
   const listeners = new Set<(events: readonly AgentEvent[], meta: AgentEventMeta) => void>()
   const emit = (events: readonly AgentEvent[], wake: AgentEventMeta['wake'] = 'sync') => {
     for (const listener of listeners) listener(events, { replay: false, wake })
@@ -51,7 +63,18 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
     ref: { backendId: 'litemiyu', get sessionId() { return nativeId ?? provisionalId } },
     cwd,
     get status() { return status },
-    capabilities: { native: {} },
+    capabilities: {
+      native: {},
+      ...(interactive ? {
+        images: { limits: imageLimits },
+        permissions: {
+          pending: () => [...approvals.values()],
+          respond(requestId, decision) {
+            if (decision.kind === 'allow-once' || decision.kind === 'reject') answer?.(requestId, decision.kind === 'allow-once')
+          },
+        },
+      } : {}),
+    },
     history: async () => {
       if (replay && turn === replay.lastTurn) {
         const events = replay.events
@@ -67,17 +90,39 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
     },
     async submit(input, placement) {
       if (status !== 'idle' || placement === 'steer') return { accepted: false, reason: 'LiteMiyu is busy or unavailable' }
-      if (input.images?.length || input.blocks?.some(block => block.type !== 'text')) {
-        return { accepted: false, reason: 'LiteMiyu currently accepts text only' }
+      const images = input.images ?? []
+      const imageBlocks = input.blocks?.filter(block => block.type === 'image').length
+      if ((!interactive && images.length > 0) ||
+        input.blocks?.some(block => block.type !== 'text' && block.type !== 'image') ||
+        (imageBlocks !== undefined && imageBlocks !== images.length)) {
+        return { accepted: false, reason: 'This LiteMiyu submission has an unsupported attachment' }
+      }
+      let staged
+      if (images.length) {
+        try { staged = await stageImages(images) } catch {
+          return { accepted: false, reason: 'Could not prepare the LiteMiyu image attachment' }
+        }
+        if (status !== 'idle') {
+          await staged.cleanup().catch(() => undefined)
+          return { accepted: false, dropped: true, reason: 'LiteMiyu is busy or unavailable' }
+        }
       }
       replay = undefined
-      const prompt = input.blocks?.map(block => block.text ?? '').join('\n') || input.text
+      const blocks = input.blocks?.filter(block => block.type === 'text')
+      const prompt = blocks?.map(block => block.text ?? '').join('\n') || input.text
       const args = ['ask', '--format', 'jsonl']
+      if (interactive) args.push(bridgeFlag)
       if (nativeId) args.push('--session', nativeId)
       const child = spawn(executable(), args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
       // If the child exits before stdin is consumed, close/error still owns the turn.
       child.stdin.on('error', () => {})
+      const sent = new Set<string>()
+      answer = (request_id, allow) => {
+        if (!approvals.has(request_id) || sent.has(request_id) || !child.stdin.writable) return
+        sent.add(request_id)
+        child.stdin.write(JSON.stringify({ request_id, allow }) + '\n')
+      }
       status = 'running'
       const position = ++turn
       const attemptId = `litemiyu-${provisionalId}-${position}`
@@ -91,7 +136,7 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
       emit([
         { type: 'pending.changed', items: [], claimed: [input.clientMessageId] },
         { type: 'turn.start', turn: position, origin: 'user', userMessageId: input.clientMessageId, time: at },
-        { type: 'user.message', id: input.clientMessageId, anchor: input.clientMessageId, seq: ++seq, turn: position, time: at, source: 'user', text: input.text, blocks: [{ type: 'text', text: input.text }] },
+        { type: 'user.message', id: input.clientMessageId, anchor: input.clientMessageId, seq: ++seq, turn: position, time: at, source: 'user', text: input.text, blocks: blocks ?? [{ type: 'text', text: input.text }], images },
         { type: 'step.start', turn: position, step: 1 },
         { type: 'assistant.attempt.start', attemptId, turn: position, step: 1 },
       ])
@@ -107,6 +152,23 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
           if (reasoning) thinking += row.text
           else text += row.text
           emit([{ type: 'assistant.delta', attemptId, index: reasoning ? 0 : 1, time, delta: { kind: reasoning ? 'reasoning' : 'text', text: row.text } }], 'frame')
+        } else if (interactive && row.type === 'approval.request' && typeof row.request_id === 'string' && !approvals.has(row.request_id)) {
+          const detail = isRecord(row.detail) ? row.detail : undefined
+          const request: PermissionRequestView = {
+            requestId: row.request_id,
+            toolName: typeof detail?.tool === 'string' ? detail.tool : typeof row.access === 'string' ? row.access : 'LiteMiyu',
+            callId: typeof row.call_id === 'string' ? row.call_id : undefined,
+            title: typeof detail?.title === 'string' ? detail.title : undefined,
+            command: typeof detail?.command === 'string' ? detail.command : undefined,
+            description: detail ? JSON.stringify(detail) : undefined,
+            defaultToNo: true,
+            suppressAlwaysAllow: true,
+            options: [{ id: 'reject', kind: 'reject' }, { id: 'once', kind: 'allow-once' }],
+          }
+          approvals.set(request.requestId, request)
+          emit([{ type: 'permission.request', request }])
+        } else if (interactive && row.type === 'approval.settled' && typeof row.request_id === 'string' && approvals.delete(row.request_id)) {
+          emit([{ type: 'permission.settled', requestId: row.request_id, outcome: row.allowed === true ? 'allow-once' : 'rejected' }])
         } else if (row.type === 'step' && typeof row.id === 'string' && typeof row.tool === 'string') {
           emit([{ type: 'tool.call', seq: ++seq, turn: position, step: 1, callId: row.id, name: row.tool, argsJson: '{}', time,
             presentation: { card: 'generic', title: typeof row.title === 'string' ? row.title : row.tool } }])
@@ -137,6 +199,10 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
       const finished = new Promise<void>(resolve => child.once('close', code => {
         lines.close()
         stop = undefined
+        answer = undefined
+        const cancelled = [...approvals.keys()].map(requestId =>
+          ({ type: 'permission.settled' as const, requestId, outcome: 'cancelled' as const }))
+        approvals.clear()
         if (status !== 'disposed') {
           status = 'idle'
           const time = Date.now()
@@ -149,13 +215,14 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
             : exit === 4 ? { kind: 'blocked', detail }
             : { kind: 'error', message: detail ?? `LiteMiyu exited (${exit ?? 'signal'})` }
           emit([
+            ...cancelled,
             ...(blocks.length ? [{ type: 'assistant.message' as const, seq: ++seq, anchor: attemptId, attemptId, turn: position, step: 1, time, blocks, canonical: true }] : []),
             { type: 'assistant.attempt.end', attemptId, outcome: blocks.length ? 'committed' : 'aborted' },
             { type: 'step.end', turn: position, step: 1 },
             { type: 'turn.end', turn: position, reason, time, usage },
           ])
         }
-        resolve()
+        void (staged?.cleanup() ?? Promise.resolve()).catch(() => undefined).then(resolve)
       }))
       stop = async () => {
         if (!stopped) {
@@ -168,7 +235,8 @@ async function open(target: OpenTarget, host: BackendHost): Promise<AgentSession
           await finished
         }
       }
-      child.stdin.end(prompt)
+      if (interactive) child.stdin.write(JSON.stringify({ text: prompt, images: staged?.paths ?? [] }) + '\n')
+      else child.stdin.end(prompt)
       return { accepted: true }
     },
     async cancel() {

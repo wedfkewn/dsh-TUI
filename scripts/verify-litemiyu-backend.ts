@@ -44,7 +44,11 @@ async function talk(session: AgentSession, text: string) {
   const timer = AbortSignal.timeout(15000)
   const timeout = new Promise<never>((_, reject) => timer.addEventListener('abort', () => reject(timer.reason), { once: true }))
   try {
-    assert.equal((await session.submit({ text, clientMessageId: text }, 'turn')).accepted, true)
+    const blocks = text === 'first prompt' ? [
+      { type: 'text', text },
+      { type: 'text', text: '<attached-file path="notes.txt">\nfixture-file-content\n</attached-file>' },
+    ] : undefined
+    assert.equal((await session.submit({ text, clientMessageId: text, blocks }, 'turn')).accepted, true)
     await Promise.race([done, timeout])
     assert.ok(events.some(event => event.type === 'pending.changed' && event.claimed?.includes(text)))
     assert.ok(events.some(event => event.type === 'assistant.delta' && event.delta.kind === 'text'))
@@ -94,13 +98,14 @@ chat = "fake/m1"
   assert.deepEqual((await catalog.list({ allProjects: true })).map(row => row.id), [id])
   assert.equal((await catalog.info?.(id, dir))?.id, id)
   assert.deepEqual((await catalog.preview?.(id, { limit: 2 }))?.map(entry => [entry.role, entry.text]),
-    [['user', 'first prompt'], ['assistant', 'LiteMiyu works']])
+    [['user', 'first prompt\n<attached-file path="notes.txt">\nfixture-file-content\n</attached-file>'], ['assistant', 'LiteMiyu works']])
   const resumed = await backend.open({ kind: 'resume', sessionId: rows[0]!.id }, host)
   const history = await resumed.history()
-  assert.ok(history.some(event => event.type === 'user.message' && event.text === 'first prompt'))
+  assert.ok(history.some(event => event.type === 'user.message' && event.text.startsWith('first prompt')))
   assert.ok(history.some(event => event.type === 'assistant.message' && event.blocks.some(block => block.text === 'LiteMiyu works')))
   await talk(resumed, 'second prompt')
   assert.equal(requests.length, 2)
+  assert.match(requests[0]!, /fixture-file-content/)
   assert.match(requests[1]!, /first prompt/)
   assert.match(requests[1]!, /second prompt/)
   console.log('PASS LiteMiyu streamed reply, native catalog, preview, and resumed context')

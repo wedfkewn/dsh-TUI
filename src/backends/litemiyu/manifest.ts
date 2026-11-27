@@ -6,6 +6,6 @@ export const manifest: BackendManifest = {
   shortLabel: 'LiteMiyu',
   inTree: true,
   backendExport: 'liteMiyuBackend',
-  capabilities: ['native'],
+  capabilities: ['native', 'images', 'permissions'],
   grants: [],
 }
